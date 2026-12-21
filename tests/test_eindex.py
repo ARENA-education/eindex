@@ -266,6 +266,15 @@ BAD_CALLS = {
         "too large",
     ),
     "bad -> names": (lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq] -> batch foo"), "'->'"),
+    "-> shrink that the offsets don't give": (
+        lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq+1] -> batch seq-2"),
+        "make seq 1 shorter, so write 'seq-1'",
+    ),
+    "-> shrink with no offset": (
+        lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq] -> batch seq-1"),
+        "no offset in the brackets makes seq shorter",
+    ),
+    "unreadable -> axis": (lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq] -> batch seq-x"), "Can't read"),
     "too many tensors": (
         lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), _ri(6, (4, 5)), "batch seq [batch seq]"),
         "2 index tensors",
@@ -373,3 +382,17 @@ def test_cpu_index_on_cuda_array_like_original():
     assert out2.device == lp2.device and torch.equal(out2.cpu(), ref_eindex(lp2, l1, l2, "b s [b s] [b s]").cpu())
     out3 = eindex(lp, lab, "b s [b s+1]")  # offset fast path
     assert torch.equal(out3.cpu(), ref_eindex(lp, lab, "b s [b s+1]").cpu())
+
+
+@pytest.mark.parametrize("rhs", ["batch seq-1", "batch seq", "seq-1 batch"])
+def test_arrow_states_the_offset_shrink(rhs):
+    """'-> batch seq-1' says (and has checked) that seq comes out one shorter; plain 'seq' still works."""
+    logprobs, tokens = _rn(3, 6, 5), _ri(5, (3, 6))
+    out = eindex(logprobs, tokens, f"batch seq [batch seq+1] -> {rhs}")
+    ref = eindex(logprobs, tokens, "batch seq [batch seq+1]")
+    assert torch.equal(out, ref if rhs.startswith("batch") else ref.T)
+
+
+def test_arrow_name_with_a_hyphen_is_still_a_name():
+    out = eindex(_rn(3, 6, 5), _ri(5, (3, 6)), "batch seq-len [batch seq-len] -> seq-len batch")
+    assert out.shape == (6, 3)
