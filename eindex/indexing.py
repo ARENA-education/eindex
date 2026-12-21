@@ -16,7 +16,7 @@ Supported grammar (a superset of the original's):
   - multiple index tensors               "... [batch seq] [batch seq]"   (1:1 with the brackets)
   - single tensor, integer-slot brackets "... [batch seq 0] [batch seq 1]"
   - offsets                              "[batch seq+1]"        (autoregressive; shrinks that axis)
-  - "-> ..." output reorder
+  - "-> ..." output reorder; "-> batch seq-1" also states (and checks) that an offset shrinks seq by 1
   - numpy arrays in / out (converted at the boundary)
   - repeated bare axes -> diagonal, e.g. "b s [b s k2] b s [b s k1] -> b s k2 k1" on a (b,s,f,b,s,f)
     jacobian gives out[b,s,k2,k1] = jac[b,s,oi[b,s,k2],b,s,ii[b,s,k1]]. The original raised on this
@@ -77,6 +77,20 @@ def _split_axes(lhs: str) -> list[str]:
     if depth != 0:
         raise EindexError(f"Unbalanced brackets in pattern {lhs!r}")
     return parts
+
+
+def _parse_out_axis(tok: str, pattern: str, names: list[str]) -> tuple[str, int | None]:
+    """An output axis after '->': 'seq' -> ('seq', None); 'seq-1' -> ('seq', 1), the axis shrunk by an offset.
+    A token that is one of the pattern's names is that name, even with a '-' in it (names like 'seq-len')."""
+    name, minus, k = tok.rpartition("-")
+    if tok in names or not minus:
+        return (tok, None)
+    if not name or not k.isdigit():
+        raise EindexError(
+            f"Can't read {tok!r} after '->' in pattern {pattern!r}: write a dimension name, or 'name-k' for a "
+            "dimension that an offset in the brackets makes k shorter"
+        )
+    return (name, int(k))
 
 
 def _parse_entry(tok: str) -> tuple[str, int, bool]:
@@ -152,7 +166,17 @@ def compile_eindex(pattern: str, verbose: bool = False, validate: bool = True) -
             if not is_digit and name not in inferred_axes:
                 inferred_axes.append(name)
     if rhs.strip():
-        out_axes = rhs.split()
+        out_parsed = [_parse_out_axis(tok, pattern, inferred_axes) for tok in rhs.split()]
+        out_axes = [name for name, _ in out_parsed]
+        for name, shrink in out_parsed:
+            # 'seq-1' after '->' states how much the offsets shrink seq: check it, so it can't be out of date
+            if shrink is not None and name in inferred_axes and shrink != offset_size.get(name, 0):
+                have = offset_size.get(name, 0)
+                raise EindexError(
+                    f"'{name}-{shrink}' after '->' in pattern {pattern!r}, but "
+                    + (f"the offsets in the brackets make {name} {have} shorter, so write '{name}-{have}'"
+                       if have else f"no offset in the brackets makes {name} shorter, so write '{name}'")
+                )
         if sorted(out_axes) != sorted(inferred_axes):
             raise EindexError(
                 "The dimensions after '->' don't match the inferred output dimensions of your indexing operation."

@@ -40,6 +40,7 @@ See the accompanying [Colab notebook](https://colab.research.google.com/drive/1K
 | `"batch [batch] d_vocab"` | `out[b,v] = arr[b, idx[b], v]` (index a middle axis) |
 | `"batch [batch seqQ k]"` | `out[b,q,k] = arr[b, idx[b,q,k]]` (brackets introduce output axes) |
 | `"batch seq [batch seq+1]"` | `out[b,s] = arr[b, s, idx[b,s+1]]`, output has `seq-1` positions |
+| `"batch seq [batch seq+1] -> batch seq-1"` | **new**: the same, saying (and checking) that the offset makes `seq` one shorter |
 | `"b s [b s k2] b s [b s k1] -> b s k2 k1"` | **new**: repeated bare axes index the diagonal — `out[b,s,k2,k1] = jac[b, s, oi[b,s,k2], b, s, ii[b,s,k1]]` |
 
 The last row is [upstream issue #4](https://github.com/callummcdougall/eindex/issues/4), which the original
