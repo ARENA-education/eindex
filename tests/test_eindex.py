@@ -4,7 +4,8 @@
 Covers: the six blog examples (basic, reorder, integer slots, multiple tensors, mid-axis index,
 bracket-introduced axes, offsets), numpy I/O, every pattern used in the ARENA course, a random-shape
 fuzzer, the issue-#4 repeated-axis / diagonal case (the reference raises; we check against a loop),
-error messages (and their `AssertionError` compatibility), caching, `verbose`, and torch.compile.
+offsets outside the brackets (the reference ignores them; a loop again), error messages (and their
+`AssertionError` compatibility), caching, `verbose`, and torch.compile.
 
     pip install -e ".[test]" && pytest
 """
@@ -92,6 +93,7 @@ def test_example5_offset():
         ("batch seq [batch seq+1]", (6, 9, 13), (6, 9), lambda a, i: a[:, :-1].gather(2, i[:, 1:, None]).squeeze(2)),
         ("batch seq [batch seq+2]", (6, 9, 13), (6, 9), lambda a, i: a[:, :-2].gather(2, i[:, 2:, None]).squeeze(2)),
         ("seq batch [seq+1 batch]", (9, 6, 13), (9, 6), lambda a, i: a[:-1].gather(2, i[1:, :, None]).squeeze(2)),
+        ("batch seq+1 [batch seq]", (6, 9, 13), (6, 9), lambda a, i: a[:, 1:].gather(2, i[:, :-1, None]).squeeze(2)),
     ],
 )
 def test_offset_gradients_match_manual_slice(pattern, arr_shape, idx_shape, manual):
@@ -204,6 +206,48 @@ def test_repeated_axis_plain_diagonal():
 
 
 # --------------------------------------------------------------------------------------------------
+# Offsets outside the brackets. The reference ignores them ("batch seq+1 [batch seq]" gives it
+# arr[b, s, idx[b, s]], without the last position); check against a loop.
+# --------------------------------------------------------------------------------------------------
+
+OUTSIDE_OFFSETS = {  # pattern: (arr shape, index shapes, output shape, the formula for one element of the output)
+    "batch seq+1 [batch seq]": ((2, 5, 7), [(2, 5)], (2, 4), lambda a, i, b, s: a[b, s + 1, i[b, s]]),
+    "batch seq+2 [batch seq+1]": ((2, 5, 7), [(2, 5)], (2, 3), lambda a, i, b, s: a[b, s + 2, i[b, s + 1]]),
+    "batch seq+1 [batch seq+2]": ((2, 5, 7), [(2, 5)], (2, 3), lambda a, i, b, s: a[b, s + 1, i[b, s + 2]]),
+    "batch seq+1 [batch seq+1]": ((2, 5, 7), [(2, 5)], (2, 4), lambda a, i, b, s: a[b, s + 1, i[b, s + 1]]),
+    "batch seq+1 [batch seq] -> seq-1 batch": ((2, 5, 7), [(2, 5)], (4, 2), lambda a, i, s, b: a[b, s + 1, i[b, s]]),
+    "batch [batch] d+1": ((4, 7, 3), [(4,)], (4, 2), lambda a, i, b, d: a[b, i[b], d + 1]),
+    "[batch] batch+1 d": ((7, 4, 3), [(4,)], (3, 3), lambda a, i, b, d: a[i[b], b + 1, d]),
+    "i i+1 [i k]": ((5, 5, 7), [(5, 3)], (4, 3), lambda a, i, n, k: a[n, n + 1, i[n, k]]),
+    "batch seq+1 [batch seq 0] [batch seq 1]": (
+        (2, 5, 7, 7), [(2, 5, 2)], (2, 4), lambda a, i, b, s: a[b, s + 1, i[b, s, 0], i[b, s, 1]],
+    ),
+    "batch seq+1 [batch seq] [batch seq+2]": (
+        (2, 5, 7, 7), [(2, 5), (2, 5)], (2, 3), lambda a, i, j, b, s: a[b, s + 1, i[b, s], j[b, s + 2]],
+    ),
+}
+
+
+@pytest.mark.parametrize("p", list(OUTSIDE_OFFSETS))
+def test_offset_outside_the_brackets(p):
+    arr_shape, idx_shapes, out_shape, element = OUTSIDE_OFFSETS[p]
+    arr, idx = _rn(*arr_shape), [_ri(7, shape) for shape in idx_shapes]
+    gt = torch.empty(out_shape)
+    for pos in np.ndindex(*out_shape):
+        gt[pos] = element(arr, *idx, *pos)
+    assert _same(eindex(arr, *idx, p), gt)
+
+
+def test_name_with_minus_k_is_still_a_name():
+    # 'seq-1' is an error only next to 'seq' (see BAD_CALLS): for tensors that are already sliced it's just a name
+    logprobs, tokens = _rn(3, 6, 5), _ri(5, (3, 6))
+    out = eindex(logprobs[:, :-1], tokens[:, 1:], "batch seq-1 [batch seq-1]")
+    assert _same(out, eindex(logprobs, tokens, "batch seq [batch seq+1]"))
+    # 'seq-len' is never an offset, not even next to 'seq'
+    assert eindex(logprobs, _ri(5, (3, 4)), "batch seq [batch seq-len]").shape == (3, 6, 4)
+
+
+# --------------------------------------------------------------------------------------------------
 # Fast path, caching, compile-cleanliness, verbose
 # --------------------------------------------------------------------------------------------------
 
@@ -272,7 +316,23 @@ BAD_CALLS = {
     ),
     "-> shrink with no offset": (
         lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq] -> batch seq-1"),
-        "no offset in the brackets makes seq shorter",
+        "no offset makes seq shorter",
+    ),
+    "-> shrink that an offset outside the brackets doesn't give": (
+        lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq+1 [batch seq] -> batch seq-2"),
+        "the offsets make seq 1 shorter, so write 'seq-1'",
+    ),
+    "negative offset in the brackets": (
+        lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq-1]"),
+        r"Add 1 to every offset of 'seq' instead: 'seq' becomes 'seq\+1', and 'seq-1' becomes 'seq'",
+    ),
+    "negative offset outside the brackets": (
+        lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq-2 [batch seq]"),
+        "Add 2 to every offset of 'seq'",
+    ),
+    "two negative offsets of one name": (  # -> "batch seq+2 [batch seq+1] [batch seq]"
+        lambda: eindex(_rn(4, 5, 6, 6), _ri(6, (4, 5)), _ri(6, (4, 5)), "batch seq [batch seq-1] [batch seq-2]"),
+        "Add 2 to every offset of 'seq'",
     ),
     "unreadable -> axis": (lambda: eindex(_rn(4, 5, 6), _ri(6, (4, 5)), "batch seq [batch seq] -> batch seq-x"), "Can't read"),
     "too many tensors": (
@@ -330,6 +390,13 @@ def test_generic_path_torch_compile_clean():
     oi, ii = _ri(7, (2, 3, 5)), _ri(7, (2, 3, 5))
     h = compile_eindex("b s [b s k2] b s [b s k1] -> b s k2 k1")
     assert torch.equal(torch.compile(h, fullgraph=True)(jac, oi, ii), h(jac, oi, ii))
+
+
+def test_offset_outside_the_brackets_torch_compile_clean():
+    torch.compiler.reset()  # Dynamo's state is per code object, and all closures share those: start afresh
+    lp, tok = _rn(4, 5, 6), _ri(6, (4, 5))
+    f = compile_eindex("batch seq+1 [batch seq]")
+    assert torch.equal(torch.compile(f, fullgraph=True)(lp, tok), f(lp, tok))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
