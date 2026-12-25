@@ -41,11 +41,13 @@ See the accompanying [Colab notebook](https://colab.research.google.com/drive/1K
 | `"batch [batch seqQ k]"` | `out[b,q,k] = arr[b, idx[b,q,k]]` (brackets introduce output axes) |
 | `"batch seq [batch seq+1]"` | `out[b,s] = arr[b, s, idx[b,s+1]]`, output has `seq-1` positions |
 | `"batch seq [batch seq+1] -> batch seq-1"` | **new**: the same, saying (and checking) that the offset makes `seq` one shorter |
+| `"batch seq+1 [batch seq]"` | **new**: `out[b,s] = arr[b, s+1, idx[b,s]]`, output has `seq-1` positions (the original ignored an offset outside the brackets) |
 | `"b s [b s k2] b s [b s k1] -> b s k2 k1"` | **new**: repeated bare axes index the diagonal — `out[b,s,k2,k1] = jac[b, s, oi[b,s,k2], b, s, ii[b,s,k1]]` |
 
 The last row is [upstream issue #4](https://github.com/callummcdougall/eindex/issues/4), which the original
 implementation raised on. Numpy arrays are accepted in and returned out. `eindex(..., verbose=True)` prints
-the inferred axis sizes and output shape.
+the inferred axis sizes and output shape. Offsets can't be negative: `"batch seq [batch seq-1]"` raises an
+error that says what to write instead.
 
 ## What's different in this fork
 
@@ -94,4 +96,5 @@ pytest
 
 The suite checks every documented pattern, every pattern used in the ARENA course, and a random-shape
 fuzz against an unmodified copy of the original implementation (`tests/reference/`), plus the
-diagonal case against a ground-truth loop, error messages, caching and `torch.compile` cleanliness.
+diagonal case and offsets outside the brackets against a ground-truth loop, error messages, caching and
+`torch.compile` cleanliness.

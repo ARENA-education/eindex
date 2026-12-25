@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="eindex-callum",
-    version="0.3.0",
+    version="0.3.1",
     packages=find_packages(exclude=["tests", "tests.*", "bench"]),
     install_requires=["torch", "numpy"],
     extras_require={"test": ["pytest", "einops"]},  # einops: only for the vendored original used as the test oracle

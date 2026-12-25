@@ -16,6 +16,8 @@ Supported grammar (a superset of the original's):
   - multiple index tensors               "... [batch seq] [batch seq]"   (1:1 with the brackets)
   - single tensor, integer-slot brackets "... [batch seq 0] [batch seq 1]"
   - offsets                              "[batch seq+1]"        (autoregressive; shrinks that axis)
+  - offsets outside the brackets, e.g. "batch seq+1 [batch seq]" gives out[b,s] = arr[b, s+1, idx[b,s]]. The
+    original ignored them: it returned arr[b, s, idx[b,s]] without the last position.
   - "-> ..." output reorder; "-> batch seq-1" also states (and checks) that an offset shrinks seq by 1
   - numpy arrays in / out (converted at the boundary)
   - repeated bare axes -> diagonal, e.g. "b s [b s k2] b s [b s k1] -> b s k2 k1" on a (b,s,f,b,s,f)
@@ -88,7 +90,7 @@ def _parse_out_axis(tok: str, pattern: str, names: list[str]) -> tuple[str, int 
     if not name or not k.isdigit():
         raise EindexError(
             f"Can't read {tok!r} after '->' in pattern {pattern!r}: write a dimension name, or 'name-k' for a "
-            "dimension that an offset in the brackets makes k shorter"
+            "dimension that an offset makes k shorter"
         )
     return (name, int(k))
 
@@ -165,6 +167,17 @@ def compile_eindex(pattern: str, verbose: bool = False, validate: bool = True) -
         for name, _off, is_digit in _entries(tok):
             if not is_digit and name not in inferred_axes:
                 inferred_axes.append(name)
+    # 'seq-1' is a name like any other (e.g. for tensors that are already sliced), but next to 'seq' it was meant as
+    # an offset: raise, rather than silently add a dimension called 'seq-1' to the output
+    split = [name.rpartition("-") for name in inferred_axes]
+    negative = [(int(k), base) for base, _, k in split if base in inferred_axes and k.isdigit()]
+    if negative:
+        k, base = max(negative)  # the largest k: when it's added to all offsets of this name, none stays negative
+        raise EindexError(
+            f"Pattern {pattern!r} has both '{base}' and '{base}-{k}', but an offset can't be negative. Add {k} to "
+            f"every offset of '{base}' instead: '{base}' becomes '{base}+{k}', and '{base}-{k}' becomes '{base}'. "
+            f"(If '{base}-{k}' is a separate dimension, give it another name.)"
+        )
     if rhs.strip():
         out_parsed = [_parse_out_axis(tok, pattern, inferred_axes) for tok in rhs.split()]
         out_axes = [name for name, _ in out_parsed]
@@ -174,8 +187,8 @@ def compile_eindex(pattern: str, verbose: bool = False, validate: bool = True) -
                 have = offset_size.get(name, 0)
                 raise EindexError(
                     f"'{name}-{shrink}' after '->' in pattern {pattern!r}, but "
-                    + (f"the offsets in the brackets make {name} {have} shorter, so write '{name}-{have}'"
-                       if have else f"no offset in the brackets makes {name} shorter, so write '{name}'")
+                    + (f"the offsets make {name} {have} shorter, so write '{name}-{have}'"
+                       if have else f"no offset makes {name} shorter, so write '{name}'")
                 )
         if sorted(out_axes) != sorted(inferred_axes):
             raise EindexError(
@@ -281,6 +294,8 @@ def compile_eindex(pattern: str, verbose: bool = False, validate: bool = True) -
     # names are exactly the output axes -> a plain torch.gather along the bracket axis. Offsets in the
     # bracket ("[batch seq+1]") are handled by slicing the index first, so this still costs one gather,
     # forwards and backwards (this is the next-token-logprob pattern, which sits in training loops).
+    # An offset outside the bracket ("batch seq+1 [batch seq]") goes to the generic path: gather would need a slice
+    # of `arr`, which makes the backward pass slower (see `_gather`).
     bare_offsets_zero = all(tok[2] == 0 for tok in axis_tokens if tok[0] == "bare")
     if (
         n_brackets == 1
@@ -352,7 +367,8 @@ def compile_eindex(pattern: str, verbose: bool = False, validate: bool = True) -
             if tok[0] == "bare":
                 p = out_pos[tok[1]]
                 shp = [true[tok[1]] if j == p else 1 for j in range(nout)]
-                steps.append(("arange", torch.arange(true[tok[1]], device=device).reshape(shp)))
+                arange = torch.arange(tok[2], tok[2] + true[tok[1]], device=device)  # "seq+1" starts at position 1
+                steps.append(("arange", arange.reshape(shp)))
             else:
                 sl: list = []  # slice / int per index-tensor axis
                 for name, off, is_digit in tok[1]:
